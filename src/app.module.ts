@@ -36,6 +36,7 @@ import { ProgressPhotosModule } from './modules/progress-photos/progress-photos.
 import { AdherenceConfigModule } from './modules/adherence/adherence-config.module';
 import { ClientFollowUpTasksModule } from './modules/client-followup-tasks/client-followup-tasks.module';
 import { BaseServiceModule } from './modules/base-service/base-service.module';
+import { MediaFallbackModule } from './modules/media-fallback/media-fallback.module';
 
 @Module({
   imports: [
@@ -79,6 +80,7 @@ import { BaseServiceModule } from './modules/base-service/base-service.module';
     AdherenceConfigModule,
     ClientFollowUpTasksModule,
     BaseServiceModule,
+    MediaFallbackModule,
   ],
   controllers: [HealthController],
   providers: [

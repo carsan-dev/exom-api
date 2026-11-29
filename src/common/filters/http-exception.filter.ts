@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { publicRequestPath } from '../../modules/media-fallback/media-fallback.path';
 
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
@@ -72,7 +73,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       ...recoveryReceipt,
       ...progressConflict,
       timestamp: new Date().toISOString(),
-      path: request.url,
+      path: publicRequestPath(request.url),
     });
   }
 }

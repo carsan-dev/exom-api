@@ -38,6 +38,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { UploadsService } from './uploads.service';
+import { ProxyUploadSlotsInterceptor } from './proxy-upload-slots.interceptor';
 
 class CreateUploadSessionDto {
   @ApiPropertyOptional()
@@ -140,6 +141,8 @@ export class UploadsController {
     },
   })
   @UseInterceptors(
+    // Before FileInterceptor: over the cap, reject before multer touches disk.
+    ProxyUploadSlotsInterceptor,
     FileInterceptor('file', {
       storage: diskStorage({
         destination: (_request, _file, callback) => {
