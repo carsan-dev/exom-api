@@ -262,6 +262,125 @@ const url = process.env.TEST_DATABASE_URL;
       ).toHaveLength(1);
     });
 
+    it('pool: session, proxied part and complete each need at most two connections', async () => {
+      // Per-request budget of two connections: the transfer-lock transaction
+      // and one autocommit connection for its durable intent writes. A request
+      // that also pins a separate live-users transaction holds two connections
+      // and then waits for a third one (hold-and-wait) until the connect timeout.
+      const owner = await transfer('LOCAL');
+      const small = new Pool({
+        connectionString: url,
+        max: 2,
+        connectionTimeoutMillis: 1000,
+        application_name: 'multipart-057-budget',
+      });
+      const smallDb = new PrismaClient({ adapter: new PrismaPg(small) });
+      let peakInUse = 0;
+      let peakWaiting = 0;
+      const sample = () => {
+        peakInUse = Math.max(peakInUse, small.totalCount - small.idleCount);
+        if (small.totalCount >= 2)
+          peakWaiting = Math.max(peakWaiting, small.waitingCount);
+      };
+      small.on('acquire', sample);
+      const sampler = setInterval(sample, 1);
+      const steps: string[] = [];
+      let sessionId = '';
+      try {
+        await assertTestDatabase(small);
+        const uploads = new UploadsService(
+          new ConfigService({
+            NODE_ENV: 'production',
+            R2_BUCKET_NAME: 'isolated-simulation',
+            R2_ENDPOINT: 'https://storage.example.test',
+            R2_ACCESS_KEY_ID: 'test',
+            R2_SECRET_ACCESS_KEY: 'test',
+          }),
+          smallDb as PrismaService,
+        );
+        const session = await uploads.createSession(
+          owner.owner_id,
+          Role.CLIENT,
+          {
+            purpose: 'AVATAR',
+            mimeType: 'image/png',
+            bytes: 68,
+            clientOperationId: 'avatar:budget',
+          },
+        );
+        expect('upload_url' in session && session.upload_url).toContain(
+          'partNumber=1',
+        );
+        steps.push('session');
+        sessionId = session.upload_id;
+        const receipt = await db.uploadTransfer.findUniqueOrThrow({
+          where: { id: session.upload_id },
+        });
+        await uploads.uploadFile(png, receipt.object_key!, 'image/png');
+        steps.push('part');
+        await expect(
+          uploads.completeSession(owner.owner_id, session.upload_id),
+        ).resolves.toMatchObject({ status: 'VERIFIED', bytes: 68 });
+        steps.push('complete');
+      } finally {
+        clearInterval(sampler);
+        small.removeListener('acquire', sample);
+        await smallDb.$disconnect();
+        if (!small.ended) await small.end();
+      }
+      expect({ steps, peakWaiting }).toEqual({
+        steps: ['session', 'part', 'complete'],
+        peakWaiting: 0,
+      });
+      expect(peakInUse).toBeLessThanOrEqual(2);
+      expect(
+        await db.uploadTransfer.findUniqueOrThrow({ where: { id: sessionId } }),
+      ).toMatchObject({ state: 'PUBLISHED', external_pending: null });
+    }, 30_000);
+
+    it('fences URL issuance on the owner inside the transfer lock (client deletion first wins)', async () => {
+      const row = await transfer();
+      const blocker = await pool.connect();
+      let settled: unknown;
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT id FROM users WHERE id=$1 FOR UPDATE', [
+          row.owner_id,
+        ]);
+        const issuing = service
+          .signedPart(row.id, 'image/png', 60, row.owner_id)
+          .then(
+            () => 'issued',
+            (error: unknown) => error,
+          );
+        let waiting = 0;
+        for (let i = 0; i < 200 && !waiting; i++) {
+          waiting = (
+            await pool.query<{ n: number }>(
+              "SELECT count(*)::int n FROM pg_stat_activity WHERE application_name='multipart-057' AND cardinality(pg_blocking_pids(pid))>0",
+            )
+          ).rows[0].n;
+          if (!waiting) await new Promise((r) => setTimeout(r, 10));
+        }
+        expect(waiting).toBeGreaterThan(0);
+        // Nothing remote or durable happens while the owner is locked.
+        expect(calls).toEqual([]);
+        await blocker.query('DELETE FROM users WHERE id=$1', [row.owner_id]);
+        await blocker.query('COMMIT');
+        settled = await issuing;
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        blocker.release();
+      }
+      expect(settled).toMatchObject({
+        message: 'La cuenta ya no está disponible',
+      });
+      expect(calls).toEqual([]);
+      expect(
+        await db.uploadTransfer.findUniqueOrThrow({ where: { id: row.id } }),
+      ).toMatchObject({ state: 'NEW', external_pending: null });
+    });
+
     it('rolls legacy missing content to a new persisted client generation without emitting direct PUT', async () => {
       const owner = await transfer('LOCAL');
       const legacy = await db.managedUpload.create({

@@ -491,8 +491,10 @@ export class NotificationsService implements OnModuleInit {
   private async resolveAccessibleClientIds(
     senderId: string,
     clientIds?: string[],
+    db: Pick<Prisma.TransactionClient, 'user' | 'adminClientAssignment'> = this
+      .prisma,
   ) {
-    const sender = await this.prisma.user.findUnique({
+    const sender = await db.user.findUnique({
       where: { id: senderId },
       select: { id: true, role: true },
     });
@@ -502,7 +504,7 @@ export class NotificationsService implements OnModuleInit {
     }
 
     if (sender.role === Role.SUPER_ADMIN) {
-      const clients = await this.prisma.user.findMany({
+      const clients = await db.user.findMany({
         where: {
           role: Role.CLIENT,
           ...(clientIds ? { id: { in: clientIds } } : {}),
@@ -519,7 +521,7 @@ export class NotificationsService implements OnModuleInit {
       );
     }
 
-    const assignments = await this.prisma.adminClientAssignment.findMany({
+    const assignments = await db.adminClientAssignment.findMany({
       where: {
         admin_id: senderId,
         ...(clientIds ? { client_id: { in: clientIds } } : {}),
@@ -539,6 +541,8 @@ export class NotificationsService implements OnModuleInit {
   private async assertAccessibleRecipientIds(
     senderId: string,
     userIds: string[],
+    db: Pick<Prisma.TransactionClient, 'user' | 'adminClientAssignment'> = this
+      .prisma,
   ) {
     const uniqueUserIds = [...new Set(userIds)];
 
@@ -551,6 +555,7 @@ export class NotificationsService implements OnModuleInit {
     const accessibleClientIds = await this.resolveAccessibleClientIds(
       senderId,
       uniqueUserIds,
+      db,
     );
     const inaccessibleUserIds = uniqueUserIds.filter(
       (userId) => !accessibleClientIds.includes(userId),
@@ -716,82 +721,98 @@ export class NotificationsService implements OnModuleInit {
       record.recipient_id,
       ...[data.client_id, data.clientId].filter(Boolean),
     ];
-    await withLiveUsers(this.prisma, references, async () => {
-      // Durable internal messages may outlive the assignment/role that selected
-      // their audience. Recheck it immediately before requesting provider delivery.
-      const clientId = data.client_id ?? data.clientId;
-      if (clientId && clientId !== record.recipient_id) {
-        try {
-          await this.assertAccessibleRecipientIds(record.recipient_id, [
-            clientId,
-          ]);
-        } catch (error) {
-          if (
-            error instanceof ForbiddenException ||
-            error instanceof NotFoundException
-          )
+    // Every query of the effect uses its transaction: the item already pins the
+    // work guard and this transaction, and must not wait for a third pool
+    // connection while holding both (pool exhaustion / hold-and-wait).
+    let acceptedMessageId: string | undefined;
+    try {
+      await withLiveUsers(this.prisma, references, async (tx) => {
+        // Durable internal messages may outlive the assignment/role that selected
+        // their audience. Recheck it immediately before requesting provider delivery.
+        const clientId = data.client_id ?? data.clientId;
+        if (clientId && clientId !== record.recipient_id) {
+          try {
+            await this.assertAccessibleRecipientIds(
+              record.recipient_id,
+              [clientId],
+              tx,
+            );
+          } catch (error) {
+            if (
+              error instanceof ForbiddenException ||
+              error instanceof NotFoundException
+            )
+              throw new PermanentWorkError('RECIPIENT_AUTHORIZATION_REVOKED');
+            throw error;
+          }
+        }
+        if (data.type === 'approval_pending') {
+          const reviewer = await tx.user.findUnique({
+            where: { id: record.recipient_id },
+            select: { role: true },
+          });
+          if (reviewer?.role !== Role.SUPER_ADMIN)
             throw new PermanentWorkError('RECIPIENT_AUTHORIZATION_REVOKED');
-          throw error;
         }
-      }
-      if (data.type === 'approval_pending') {
-        const reviewer = await this.prisma.user.findUnique({
+        if (record.requires_client_role) {
+          try {
+            await this.assertAccessibleRecipientIds(
+              record.sender_id,
+              [record.recipient_id],
+              tx,
+            );
+          } catch (error) {
+            if (
+              error instanceof ForbiddenException ||
+              error instanceof NotFoundException
+            )
+              throw new PermanentWorkError('AUTHORIZATION_REVOKED');
+            throw error;
+          }
+        }
+        const user = await tx.user.findUnique({
           where: { id: record.recipient_id },
-          select: { role: true },
+          select: { fcm_token: true, is_active: true },
         });
-        if (reviewer?.role !== Role.SUPER_ADMIN)
-          throw new PermanentWorkError('RECIPIENT_AUTHORIZATION_REVOKED');
-      }
-      if (record.requires_client_role) {
-        try {
-          await this.assertAccessibleRecipientIds(record.sender_id, [
-            record.recipient_id,
-          ]);
-        } catch (error) {
-          if (
-            error instanceof ForbiddenException ||
-            error instanceof NotFoundException
-          )
-            throw new PermanentWorkError('AUTHORIZATION_REVOKED');
-          throw error;
-        }
-      }
-      const user = await this.prisma.user.findUnique({
-        where: { id: record.recipient_id },
-        select: { fcm_token: true, is_active: true },
-      });
-      if (!user?.is_active)
-        throw new PermanentWorkError('RECIPIENT_UNAVAILABLE');
-      if (!user.fcm_token) throw new PermanentWorkError('NO_FCM_TOKEN');
-      const messageId = await admin.messaging().send({
-        token: user.fcm_token,
-        notification: { title: record.title, body: record.body },
-        data: { ...data, notification_id: record.id },
-        android: {
-          priority: 'high',
-          notification: {
-            channelId: NotificationsService.defaultChannelId,
-            sound: 'default',
+        if (!user?.is_active)
+          throw new PermanentWorkError('RECIPIENT_UNAVAILABLE');
+        if (!user.fcm_token) throw new PermanentWorkError('NO_FCM_TOKEN');
+        const messageId = await admin.messaging().send({
+          token: user.fcm_token,
+          notification: { title: record.title, body: record.body },
+          data: { ...data, notification_id: record.id },
+          android: {
+            priority: 'high',
+            notification: {
+              channelId: NotificationsService.defaultChannelId,
+              sound: 'default',
+            },
           },
-        },
-        apns: {
-          headers: { 'apns-priority': '10' },
-          payload: { aps: { sound: 'default' } },
-        },
+          apns: {
+            headers: { 'apns-priority': '10' },
+            payload: { aps: { sound: 'default' } },
+          },
+        });
+        if (!messageId) throw new Error('PROVIDER_ACCEPTANCE_MISSING');
+        acceptedMessageId = messageId;
       });
-      if (!messageId) throw new Error('PROVIDER_ACCEPTANCE_MISSING');
-      // The business/outbox transaction has already committed. This update is
-      // evidence of provider acceptance, never of device delivery or reading.
-      await this.prisma.notification.update({
-        where: { id },
-        data: {
-          status: NotificationStatus.SENT,
-          provider_message_id: messageId,
-          sent_at: new Date(),
-          error: null,
-        },
-      });
-    });
+    } finally {
+      // Written after the live-users transaction is released (no hold-and-wait:
+      // only the guard plus one connection) and in autocommit, so the evidence
+      // of provider acceptance survives a failed or expired transaction.
+      // updateMany tolerates the row having been removed by a client deletion.
+      // This is evidence of provider acceptance, never of device delivery or reading.
+      if (acceptedMessageId)
+        await this.prisma.notification.updateMany({
+          where: { id, status: { not: NotificationStatus.SENT } },
+          data: {
+            status: NotificationStatus.SENT,
+            provider_message_id: acceptedMessageId,
+            sent_at: new Date(),
+            error: null,
+          },
+        });
+    }
   }
 
   private async sendToRecipients(

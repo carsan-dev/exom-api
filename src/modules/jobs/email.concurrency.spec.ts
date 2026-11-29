@@ -1,4 +1,5 @@
 import { assertTestDatabase } from '../../../scripts/test-database.cjs';
+import { Logger } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Pool } from 'pg';
@@ -283,6 +284,133 @@ const url = process.env.TEST_DATABASE_URL;
         status: 'DONE',
         payload: { channel: 'FIREBASE_EMAIL', accepted: true },
       });
+    });
+
+    it('pool: an EMAIL item needs only its work guard plus one connection (Resend and Firebase)', async () => {
+      // Per-item budget: the guard and ONE more connection. An item that holds
+      // the guard and the live-users transaction and then asks the pool for a
+      // third connection waits on itself (hold-and-wait) until the connect timeout.
+      const small = new Pool({
+        connectionString: url,
+        max: 2,
+        connectionTimeoutMillis: 1000,
+      });
+      const smallDb = new PrismaClient({ adapter: new PrismaPg(small) });
+      Object.assign(smallDb, { postgresqlPool: small });
+      const warnings: string[] = [];
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation((message: unknown) => {
+          warnings.push(String(message));
+        });
+      let peakInUse = 0;
+      let peakWaiting = 0;
+      const sample = () => {
+        peakInUse = Math.max(peakInUse, small.totalCount - small.idleCount);
+        if (small.totalCount >= 2)
+          peakWaiting = Math.max(peakWaiting, small.waitingCount);
+      };
+      small.on('acquire', sample);
+      const sampler = setInterval(sample, 1);
+      const firebaseKey = `${key}:firebase`;
+      try {
+        await assertTestDatabase(small);
+        const smallJobs = new JobsService(smallDb as PrismaService);
+        new EmailService(
+          config,
+          smallDb as PrismaService,
+          smallJobs,
+        ).onModuleInit();
+        await enqueue();
+        await smallJobs.runKey(key);
+        const firebaseJobs = new JobsService(smallDb as PrismaService);
+        new EmailService(
+          new ConfigService({ FIREBASE_WEB_API_KEY: 'test-only' }),
+          smallDb as PrismaService,
+          firebaseJobs,
+        ).onModuleInit();
+        fetchMock.mockResolvedValue(
+          new Response(JSON.stringify({ email: recipient }), { status: 200 }),
+        );
+        await enqueueWork(
+          db,
+          firebaseKey,
+          'EMAIL',
+          { kind: 'invitation' },
+          owner,
+        );
+        await firebaseJobs.runKey(firebaseKey);
+      } finally {
+        clearInterval(sampler);
+        small.removeListener('acquire', sample);
+        warn.mockRestore();
+        await smallDb.$disconnect();
+        if (!small.ended) await small.end();
+      }
+      expect({ peakWaiting, warnings }).toEqual({
+        peakWaiting: 0,
+        warnings: [],
+      });
+      expect(peakInUse).toBeLessThanOrEqual(2);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(await row()).toMatchObject({
+        status: 'DONE',
+        attempts: 1,
+        payload: { channel: 'RESEND', accepted: true },
+      });
+      expect(
+        await db.durableWork.findUniqueOrThrow({ where: { key: firebaseKey } }),
+      ).toMatchObject({
+        status: 'DONE',
+        attempts: 1,
+        payload: { channel: 'FIREBASE_EMAIL', accepted: true },
+      });
+    }, 30_000);
+
+    it('P6-03: acceptance survives a failed live-users transaction and the retry does not send again', async () => {
+      await enqueue();
+      // Deterministic failure of the transaction that wraps the provider call:
+      // its callback runs for real and then fails once the provider has been
+      // called, so PostgreSQL rolls it back as a failed or expired commit would.
+      const realTransaction = db.$transaction.bind(db) as (
+        callback: (tx: unknown) => Promise<unknown>,
+        options?: unknown,
+      ) => Promise<unknown>;
+      const transaction = jest.spyOn(db, '$transaction').mockImplementation(((
+        callback: (tx: unknown) => Promise<unknown>,
+        options?: unknown,
+      ) =>
+        realTransaction(async (tx) => {
+          const sent = fetchMock.mock.calls.length;
+          const result = await callback(tx);
+          if (fetchMock.mock.calls.length > sent) throw Error('commit-failed');
+          return result;
+        }, options)) as never);
+      const warn = jest
+        .spyOn(Logger.prototype, 'warn')
+        .mockImplementation(() => undefined);
+      try {
+        await jobs.runKey(key);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(await row()).toMatchObject({
+          status: 'PENDING',
+          payload: {
+            channel: 'RESEND',
+            accepted: true,
+            providerMessageId: 'email-accepted',
+          },
+        });
+        await due();
+        await jobs.runKey(key);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(await row()).toMatchObject({
+          status: 'DONE',
+          payload: { accepted: true, providerMessageId: 'email-accepted' },
+        });
+      } finally {
+        transaction.mockRestore();
+        warn.mockRestore();
+      }
     });
   },
 );

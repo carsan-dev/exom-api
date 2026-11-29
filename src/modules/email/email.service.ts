@@ -119,20 +119,32 @@ export class EmailService implements OnModuleInit {
     };
     const kind =
       payload.kind === 'invitation' ? 'invitation' : 'password-reset';
-    await withLiveUsers(this.prisma, [work.owner_id], async () => {
+    const owner = work.owner_id;
+    // Claim and recipient checks, always on the live-users transaction: each
+    // phase holds the work guard plus that ONE connection and never asks the
+    // pool for another one while both are pinned (hold-and-wait).
+    const liveRecipient = async (tx: Prisma.TransactionClient) => {
       if (
-        !(await this.prisma.durableWork.findFirst({
+        !(await tx.durableWork.findFirst({
           where: claim,
           select: { key: true },
         }))
       )
         throw new PermanentWorkError('CLAIM_LOST');
-      const user = await this.prisma.user.findUnique({
-        where: { id: work.owner_id! },
+      const user = await tx.user.findUnique({
+        where: { id: owner },
         select: { email: true, is_active: true },
       });
       if (!user?.is_active)
         throw new PermanentWorkError('RECIPIENT_UNAVAILABLE');
+      return user;
+    };
+    // Phase 1 commits the exact provider payload (channel, recipient and the
+    // Resend body) BEFORE any provider call, so every retry keeps the channel,
+    // the Idempotency-Key and the body. Still under the user lock (serialized
+    // with client deletion); every write is filtered by the claim.
+    const prepared = await withLiveUsers(this.prisma, [owner], async (tx) => {
+      const user = await liveRecipient(tx);
       if (
         typeof payload.recipientEmail === 'string' &&
         payload.recipientEmail !== user.email
@@ -143,7 +155,7 @@ export class EmailService implements OnModuleInit {
         (payload.channel !== 'RESEND' &&
           (!this.resendApiKey || !this.resendFromEmail))
       ) {
-        await this.prisma.durableWork.update({
+        await tx.durableWork.update({
           where: claim,
           data: {
             payload: {
@@ -153,24 +165,10 @@ export class EmailService implements OnModuleInit {
             },
           },
         });
-        await this.sendFirebaseTemplateEmail(user.email);
-        await this.prisma.durableWork.update({
-          where: claim,
-          data: {
-            payload: {
-              kind,
-              channel: 'FIREBASE_EMAIL',
-              accepted: true,
-              acceptedAt: new Date().toISOString(),
-            },
-          },
-        });
-        return;
+        return { channel: 'FIREBASE_EMAIL' as const, to: user.email };
       }
       if (!this.resendApiKey || !this.resendFromEmail)
         throw new PermanentWorkError('EMAIL_PROVIDER_NOT_CONFIGURED');
-      let request: Prisma.InputJsonObject;
-      let preparedAt: string;
       if (
         payload.request &&
         typeof payload.request === 'object' &&
@@ -190,60 +188,90 @@ export class EmailService implements OnModuleInit {
           throw new PermanentWorkError('EMAIL_RECIPIENT_CHANGED');
         if (Date.now() - Date.parse(payload.preparedAt) >= 23 * 3600000)
           throw new PermanentWorkError('EMAIL_DEDUP_WINDOW_EXPIRED');
-        request = {
+        const request: Prisma.InputJsonObject = {
           from: saved.from,
           to: saved.to,
           subject: saved.subject,
           html: saved.html,
           text: saved.text,
         };
-        preparedAt = payload.preparedAt;
-      } else {
-        const actionLink = await admin
-          .auth()
-          .generatePasswordResetLink(user.email);
-        request = this.buildResendRequest(user.email, actionLink, kind);
-        preparedAt = new Date().toISOString();
-        // Persist the exact payload before the provider call so retries use the
-        // same Resend idempotency key AND body. Never expose this private link.
+        return { channel: 'RESEND' as const, to: saved.to, request };
+      }
+      const actionLink = await admin
+        .auth()
+        .generatePasswordResetLink(user.email);
+      const request: Prisma.InputJsonObject = this.buildResendRequest(
+        user.email,
+        actionLink,
+        kind,
+      );
+      const preparedAt = new Date().toISOString();
+      // Persist the exact payload before the provider call so retries use the
+      // same Resend idempotency key AND body. Never expose this private link.
+      await tx.durableWork.update({
+        where: claim,
+        data: { payload: { kind, channel: 'RESEND', request, preparedAt } },
+      });
+      return { channel: 'RESEND' as const, to: user.email, request };
+    });
+    // Phase 2: the provider call, under the user lock, after rechecking on the
+    // same transaction that the claim is ours and the recipient is still active
+    // with the prepared address.
+    let accepted: Prisma.InputJsonObject | undefined;
+    try {
+      await withLiveUsers(this.prisma, [owner], async (tx) => {
+        const user = await liveRecipient(tx);
+        if (user.email !== prepared.to)
+          throw new PermanentWorkError('EMAIL_RECIPIENT_CHANGED');
+        if (prepared.channel === 'FIREBASE_EMAIL') {
+          await this.sendFirebaseTemplateEmail(user.email);
+          accepted = {
+            kind,
+            channel: 'FIREBASE_EMAIL',
+            accepted: true,
+            acceptedAt: new Date().toISOString(),
+          };
+          return;
+        }
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          signal: AbortSignal.timeout(30000),
+          headers: {
+            Authorization: 'Bearer ' + this.resendApiKey,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': work.key,
+          },
+          body: JSON.stringify(prepared.request),
+        });
+        if (!response.ok) throw new Error('EMAIL_PROVIDER_REJECTED');
+        const receipt: unknown = await response.json();
+        if (
+          !receipt ||
+          typeof receipt !== 'object' ||
+          !('id' in receipt) ||
+          typeof receipt.id !== 'string' ||
+          !receipt.id
+        )
+          throw new Error('EMAIL_ACCEPTANCE_MISSING');
+        accepted = {
+          kind,
+          channel: 'RESEND',
+          accepted: true,
+          providerMessageId: receipt.id,
+          acceptedAt: new Date().toISOString(),
+        };
+      });
+    } finally {
+      // Phase 3, after the live-users transaction is released and in autocommit:
+      // the acceptance receipt survives a failed or expired transaction, so the
+      // retry returns early instead of calling the provider again. Filtered by
+      // the claim: a stale worker never overwrites a newer receipt.
+      if (accepted)
         await this.prisma.durableWork.update({
           where: claim,
-          data: { payload: { kind, channel: 'RESEND', request, preparedAt } },
+          data: { payload: accepted },
         });
-      }
-      const response = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        signal: AbortSignal.timeout(30000),
-        headers: {
-          Authorization: 'Bearer ' + this.resendApiKey,
-          'Content-Type': 'application/json',
-          'Idempotency-Key': work.key,
-        },
-        body: JSON.stringify(request),
-      });
-      if (!response.ok) throw new Error('EMAIL_PROVIDER_REJECTED');
-      const receipt: unknown = await response.json();
-      if (
-        !receipt ||
-        typeof receipt !== 'object' ||
-        !('id' in receipt) ||
-        typeof receipt.id !== 'string' ||
-        !receipt.id
-      )
-        throw new Error('EMAIL_ACCEPTANCE_MISSING');
-      await this.prisma.durableWork.update({
-        where: claim,
-        data: {
-          payload: {
-            kind,
-            channel: 'RESEND',
-            accepted: true,
-            providerMessageId: receipt.id,
-            acceptedAt: new Date().toISOString(),
-          },
-        },
-      });
-    });
+    }
   }
 
   /** Sender of Resend emails, or undefined when Resend is not configured. */
