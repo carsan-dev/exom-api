@@ -485,9 +485,15 @@ describe('UploadsService', () => {
       managedUpload.findUniqueOrThrow.mockResolvedValue(
         session(ManagedUploadStatus.PENDING),
       );
+      // Consume the lazy read stream before the finally removes the file;
+      // otherwise it opens after rmSync and emits an unhandled ENOENT.
       const put = jest
         .spyOn(MultipartTransfer.prototype, 'put')
-        .mockResolvedValue(undefined as never);
+        .mockImplementation(async (_id, _type, body) => {
+          for await (const _chunk of body as AsyncIterable<unknown>) {
+            void _chunk;
+          }
+        });
       const source = path.join(os.tmpdir(), `exom-owner-fence-${Date.now()}`);
       fs.writeFileSync(source, 'hello');
       try {
