@@ -1520,3 +1520,14 @@ model BaseDelivery {
   @@unique([subscriber_id, month])
   @@map("base_deliveries")
 }
+
+// Monthly egress budget of the media fallback (plan media-fallback-api, MF-D6).
+// One row per natural UTC month ('YYYY-MM'). Reservations are a single atomic
+// INSERT … ON CONFLICT DO UPDATE … WHERE bytes + n <= cap; refunds clamp at 0.
+model MediaFallbackUsage {
+  month      String   @id @db.VarChar(7)
+  bytes      BigInt   @default(0)
+  updated_at DateTime @default(now()) @db.Timestamptz(3)
+
+  @@map("media_fallback_usage")
+}

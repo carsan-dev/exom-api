@@ -29,6 +29,7 @@ import * as path from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
 import { withLiveUsers } from '../../common/user-external-effect';
 import { MultipartTransfer } from './multipart-transfer';
+import { mediaFallbackSource } from '../media-fallback/media-fallback.path';
 
 type TransactionClient = Omit<
   PrismaClient,
@@ -42,6 +43,22 @@ const VIDEO_MIME_TYPES = new Set([
   'video/x-m4v',
   'video/webm',
 ]);
+/** True only for the MIME types accepted by managed uploads. */
+export function isManagedUploadMimeType(value: string | undefined): boolean {
+  if (!value) return false;
+  const mime = value.split(';', 1)[0].trim().toLowerCase();
+  return IMAGE_MIME_TYPES.has(mime) || VIDEO_MIME_TYPES.has(mime);
+}
+
+/** Read-only R2 access shared with the media fallback (MF-D1/MF-D2). */
+export interface R2ReadAccess {
+  client: S3Client;
+  bucket: string;
+  endpoint: string;
+  maxSignedReadSeconds: number;
+  extractKey(fileUrl: string): string | null;
+}
+
 const IMAGE_LIMIT = 10 * 1024 * 1024;
 const FEEDBACK_VIDEO_LIMIT = 100 * 1024 * 1024;
 const EXERCISE_VIDEO_LIMIT = 250 * 1024 * 1024;
@@ -717,6 +734,17 @@ export class UploadsService {
     return PRESIGNED_TTL_SECONDS * 1000;
   }
 
+  /** The same client, bucket and limits that sign reads; no new credentials. */
+  r2ReadAccess(): R2ReadAccess {
+    return {
+      client: this.s3Client,
+      bucket: this.bucket,
+      endpoint: this.endpoint,
+      maxSignedReadSeconds: this.signedReadExpiresIn,
+      extractKey: (fileUrl) => this.extractManagedFileKey(fileUrl),
+    };
+  }
+
   cancelTransfersForClientDeletion(ownerId: string): Promise<boolean> {
     return this.transfers.cancelOwner(ownerId);
   }
@@ -1085,6 +1113,10 @@ export class UploadsService {
   }
 
   extractManagedFileKey(fileUrl: string): string | null {
+    return this.extractKey(fileUrl, true);
+  }
+
+  private extractKey(fileUrl: string, unwrapFallback: boolean): string | null {
     const raw = fileUrl.trim();
     if (raw.startsWith('r2://')) {
       return this.normalizeObjectKey(
@@ -1100,6 +1132,16 @@ export class UploadsService {
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
       return null;
+
+    // MF-D14: a client must never persist a fallback URL, but if one arrives
+    // in a write it resolves to the same object as the presigned URL inside.
+    // Only one level is unwrapped; the inner URL must itself be managed.
+    const wrapped = mediaFallbackSource(parsed);
+    if (wrapped !== undefined) {
+      return unwrapFallback && wrapped !== null
+        ? this.extractKey(wrapped, false)
+        : null;
+    }
 
     const publicBase = this.parseConfiguredUrl(this.publicUrl);
     if (publicBase && parsed.origin === publicBase.origin) {

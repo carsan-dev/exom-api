@@ -1284,6 +1284,11 @@
         }
       ]
     },
+    "MediaFallbackController_get": {
+      "schema": {},
+      "dataOptional": true,
+      "parameters": []
+    },
     "MetricsController_getOverview": {
       "schema": {
         "$ref": "#/components/schemas/Wire294"
