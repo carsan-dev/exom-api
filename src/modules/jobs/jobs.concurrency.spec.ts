@@ -621,7 +621,7 @@ integration('P6 PostgreSQL durable jobs and delivery', () => {
   it('P6-03: acceptance followed by crash before SENT allows residual duplicate', async () => {
     await pending('crash');
     const update = jest
-      .spyOn(db.notification, 'update')
+      .spyOn(db.notification, 'updateMany')
       .mockRejectedValueOnce(Error('crash-before-receipt'));
     await one.runKey(key('crash'));
     update.mockRestore();

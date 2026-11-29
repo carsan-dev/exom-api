@@ -223,44 +223,47 @@ export class UploadsService {
     ) {
       return this.serializeSession(session);
     }
-    return withLiveUsers(this.prisma, [ownerId], async () => {
-      const transfer = this.isDev
-        ? null
-        : await this.prisma.uploadTransfer.findUnique({
-            where: { id: session.id },
-          });
-      // Flutter reconciles /complete before sending bytes. Preserve that path for
-      // lost Complete responses and legacy sessions without issuing another PUT.
-      if (
-        !this.isDev &&
-        (!transfer ||
-          transfer.protocol === 'DIRECT' ||
-          ['COMPLETING', 'PUBLISHED'].includes(transfer.state))
-      ) {
-        return this.serializeSession(session);
-      }
-      const uploadUrl = this.isDev
-        ? `/uploads/sessions/${session.id}/file`
-        : await this.transfers.signedPart(
-            session.id,
-            session.mime_type,
-            PRESIGNED_TTL_SECONDS,
-          );
+    const transfer = this.isDev
+      ? null
+      : await this.prisma.uploadTransfer.findUnique({
+          where: { id: session.id },
+        });
+    // Flutter reconciles /complete before sending bytes. Preserve that path for
+    // lost Complete responses and legacy sessions without issuing another PUT.
+    if (
+      !this.isDev &&
+      (!transfer ||
+        transfer.protocol === 'DIRECT' ||
+        ['COMPLETING', 'PUBLISHED'].includes(transfer.state))
+    ) {
+      return this.serializeSession(session);
+    }
+    // The presigned PUT is issued inside the transfer lock, whose transaction
+    // takes FOR KEY SHARE on the owner first: no withLiveUsers transaction
+    // pinned around it (one connection per request instead of two).
+    const uploadUrl = this.isDev
+      ? await withLiveUsers(this.prisma, [ownerId], () =>
+          Promise.resolve(`/uploads/sessions/${session.id}/file`),
+        )
+      : await this.transfers.signedPart(
+          session.id,
+          session.mime_type,
+          PRESIGNED_TTL_SECONDS,
+          ownerId,
+        );
 
-      return {
-        upload_id: session.id,
-        upload_url: uploadUrl,
-        file_url: this.buildStoredFileUrl(session.object_key),
-        expires_at: session.expires_at,
-        status: session.status,
-        transport: this.isDev ? 'proxy' : 'direct',
-        presigned_expires_at: new Date(
-          Date.now() + PRESIGNED_TTL_SECONDS * 1000,
-        ),
-        max_bytes: limit,
-        content_type: mimeType,
-      };
-    });
+    return {
+      upload_id: session.id,
+      upload_url: uploadUrl,
+      file_url: this.buildStoredFileUrl(session.object_key),
+      expires_at: session.expires_at,
+      // Upcast (narrowed to PENDING above): the response keeps the status enum.
+      status: session.status as ManagedUploadStatus,
+      transport: this.isDev ? 'proxy' : 'direct',
+      presigned_expires_at: new Date(Date.now() + PRESIGNED_TTL_SECONDS * 1000),
+      max_bytes: limit,
+      content_type: mimeType,
+    };
   }
 
   async completeSession(ownerId: string, sessionId: string) {
@@ -300,9 +303,8 @@ export class UploadsService {
           where: { id: session.id },
         });
     if (!this.isDev) {
-      await withLiveUsers(this.prisma, [ownerId], () =>
-        this.transfers.publish(session.id),
-      );
+      // The owner lock is taken inside the transfer-lock transaction.
+      await this.transfers.publish(session.id, ownerId);
     }
     try {
       inspected = await this.inspectObject(session.object_key);
@@ -719,15 +721,23 @@ export class UploadsService {
     const upload = await this.prisma.managedUpload.findUniqueOrThrow({
       where: { object_key: fileKey },
     });
-    return withLiveUsers(this.prisma, [upload.owner_id], async () => {
-      if (this.isDev) return this.uploadFileLocal(buffer, fileKey);
-      await this.transfers.put(upload.id, contentType, buffer, buffer.length);
-      const file_url = this.buildStoredFileUrl(fileKey);
-      return {
-        file_url,
-        signed_read_url: await this.getSignedReadUrl(file_url),
-      };
-    });
+    if (this.isDev)
+      return withLiveUsers(this.prisma, [upload.owner_id], () =>
+        this.uploadFileLocal(buffer, fileKey),
+      );
+    // The owner lock is taken inside the transfer-lock transaction.
+    await this.transfers.put(
+      upload.id,
+      contentType,
+      buffer,
+      buffer.length,
+      upload.owner_id,
+    );
+    const file_url = this.buildStoredFileUrl(fileKey);
+    return {
+      file_url,
+      signed_read_url: await this.getSignedReadUrl(file_url),
+    };
   }
 
   credentialLifetimeMs(): number {
@@ -1232,20 +1242,25 @@ export class UploadsService {
     const upload = await this.prisma.managedUpload.findUniqueOrThrow({
       where: { object_key: fileKey },
     });
-    return withLiveUsers(this.prisma, [upload.owner_id], async () => {
-      if (this.isDev) {
+    if (this.isDev)
+      return withLiveUsers(this.prisma, [upload.owner_id], async () => {
         const targetPath = this.localFilePath(fileKey);
         await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
         await fs.promises.copyFile(sourcePath, targetPath);
-        return;
-      }
-      const body = fs.createReadStream(sourcePath);
-      try {
-        await this.transfers.put(upload.id, contentType, body, bytes);
-      } finally {
-        body.destroy();
-      }
-    });
+      });
+    const body = fs.createReadStream(sourcePath);
+    try {
+      // The owner lock is taken inside the transfer-lock transaction.
+      await this.transfers.put(
+        upload.id,
+        contentType,
+        body,
+        bytes,
+        upload.owner_id,
+      );
+    } finally {
+      body.destroy();
+    }
   }
 
   private localFilePath(fileKey: string): string {
