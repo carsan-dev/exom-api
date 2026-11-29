@@ -586,7 +586,17 @@ describe('adherence day freeze on fresh owned PG17', () => {
 
     it('upgrades a database migrated to 20261115120000 without touching its data', async () => {
       expect(upgradedDigest).toEqual(legacyDigest);
-      expect(await tableDigests(scratch)).toEqual(legacyDigest);
+      // Later migrations may add new tables, but only empty ones; every table
+      // that existed before keeps exactly its data.
+      const finalDigest = await tableDigests(scratch);
+      const added = [...finalDigest.keys()].filter(
+        (name) => !legacyDigest.has(name),
+      );
+      for (const name of added) {
+        expect(finalDigest.get(name)).toBe('d41d8cd98f00b204e9800998ecf8427e');
+        finalDigest.delete(name);
+      }
+      expect(finalDigest).toEqual(legacyDigest);
       expect(await count(scratch)).toBe(0);
       await structure(scratch);
     });

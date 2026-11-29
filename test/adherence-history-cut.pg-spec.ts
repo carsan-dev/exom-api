@@ -191,6 +191,7 @@ describe('actual complete immutable history cut on PG17', () => {
       '20261117120000_adherence_day_bases',
       '20261118120000_disable_adherence_journal_triggers',
       '20261123120000_profile_onboarding_state',
+      '20261129120000_media_fallback_usage',
     ]);
     const databaseUrl = url.toString();
     execFileSync(
