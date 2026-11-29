@@ -26,6 +26,13 @@ import {
 import { AutoAssignmentMaterializerService } from '../assignments/auto-assignment-materializer.service';
 
 const TZ = 'Europe/Madrid';
+// Pool budget (DATABASE_POOL_MAX default 10): this runs inside a work slot that
+// already pins its guard connection, and each reconcile pins one transaction.
+// Worst case with WORK_CONCURRENCY 4: 3 FCM slots x 2 (guard + live-users tx)
+// + this slot (1 guard + 2) = 9, leaving one connection for HTTP and crons.
+// The "= 9" assumes the other slots are FCM; the EMAIL handler
+// (modules/email/email.service.ts ~l.122) still retains 3 connections (pending, other scope).
+const SCHEDULE_RECONCILE_CONCURRENCY = 2;
 const mealReminderSlots = [
   { type: MealType.BREAKFAST, label: 'desayuno' },
   { type: MealType.LUNCH, label: 'comida' },
@@ -76,7 +83,7 @@ export class NotificationsSchedulerService implements OnModuleInit {
           end: date,
           dates: [date],
         }),
-      8,
+      SCHEDULE_RECONCILE_CONCURRENCY,
     );
   }
 

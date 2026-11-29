@@ -6,6 +6,7 @@ import { DurableWork, Prisma } from '@prisma/client';
 import { PoolClient } from 'pg';
 import { PrismaService } from '../../prisma/prisma.service';
 import { withWorkGuard } from './work-guard';
+import { errorDiagnostic } from './error-diagnostic';
 
 export const workContext = new AsyncLocalStorage<DurableWork>();
 export class PermanentWorkError extends Error {}
@@ -161,8 +162,10 @@ export class JobsService {
               code,
               attempt,
             );
+            // Log-only: class and allowlisted code, never the message.
+            const diagnostic = errorDiagnostic(error);
             this.logger.warn(
-              `Durable work ${work.kind}: ${terminal ? 'FAILED' : 'RETRY'} (${code})`,
+              `Durable work ${work.kind}: ${terminal ? 'FAILED' : 'RETRY'} (${code}) errorClass=${diagnostic.errorClass} errorCode=${diagnostic.code ?? 'none'}`,
             );
           }
           return true; // One bounded unit per slot per tick; no unbounded drain loop.

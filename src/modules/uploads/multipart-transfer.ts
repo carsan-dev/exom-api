@@ -16,9 +16,12 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { UploadTransfer } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { lockLiveUsers } from '../../common/user-external-effect';
 import { Readable } from 'node:stream';
 
 /** User lock (when alive), then transfer advisory lock, then receipt updates.
+ * Both locks live in ONE transaction: a request pins that connection plus, at
+ * most, one transient autocommit connection, never two transactions at once.
  * Intent writes use a separate committed transaction BEFORE the remote effect.
  * A process/connection loss therefore never rolls back recovery metadata.
  */
@@ -29,9 +32,16 @@ export class MultipartTransfer {
     private readonly bucket: string,
   ) {}
 
-  private locked<T>(id: string, action: () => Promise<T>): Promise<T> {
+  private locked<T>(
+    id: string,
+    liveOwner: string | undefined,
+    action: () => Promise<T>,
+  ): Promise<T> {
     return this.db.$transaction(
       async (tx) => {
+        // FOR KEY SHARE on the live owner before the transfer lock (users
+        // first, as client deletion), instead of a caller-side withLiveUsers.
+        if (liveOwner) await lockLiveUsers(tx, [liveOwner]);
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`upload-transfer:${id}`}, 0))::text`;
         return action();
       },
@@ -127,8 +137,13 @@ export class MultipartTransfer {
     return row;
   }
 
-  signedPart(id: string, mime: string, ttl: number): Promise<string> {
-    return this.locked(id, async () => {
+  signedPart(
+    id: string,
+    mime: string,
+    ttl: number,
+    liveOwner?: string,
+  ): Promise<string> {
+    return this.locked(id, liveOwner, async () => {
       const row = await this.open(id, mime);
       return getSignedUrl(
         this.s3,
@@ -143,8 +158,9 @@ export class MultipartTransfer {
     mime: string,
     body: Buffer | Readable,
     bytes: number,
+    liveOwner?: string,
   ): Promise<void> {
-    return this.locked(id, async () => {
+    return this.locked(id, liveOwner, async () => {
       const row = await this.open(id, mime);
       // UploadPart cannot publish. The multipart ID remains durable on any error.
       await this.s3.send(
@@ -158,8 +174,8 @@ export class MultipartTransfer {
     });
   }
 
-  publish(id: string): Promise<void> {
-    return this.locked(id, async () => {
+  publish(id: string, liveOwner?: string): Promise<void> {
+    return this.locked(id, liveOwner, async () => {
       let row = await this.db.uploadTransfer.findUnique({ where: { id } });
       // Historical direct objects remain inspectable, but cannot gain new PUT URLs.
       if (!row || row.protocol !== 'MULTIPART') return;
@@ -225,7 +241,7 @@ export class MultipartTransfer {
   }
 
   cancel(id: string): Promise<boolean> {
-    return this.locked(id, async () => {
+    return this.locked(id, undefined, async () => {
       let row = await this.db.uploadTransfer.findUniqueOrThrow({
         where: { id },
       });
