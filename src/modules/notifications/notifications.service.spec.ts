@@ -52,6 +52,7 @@ describe('NotificationsService', () => {
       findUnique: jest.Mock;
       findUniqueOrThrow: jest.Mock;
       update: jest.Mock;
+      updateMany: jest.Mock;
       create: jest.Mock<
         Promise<ReturnType<typeof createNotification>>,
         [unknown]
@@ -102,6 +103,7 @@ describe('NotificationsService', () => {
         findUnique: jest.fn(),
         findUniqueOrThrow: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn(),
         create: jest.fn<
           Promise<ReturnType<typeof createNotification>>,
           [unknown]
@@ -149,6 +151,18 @@ describe('NotificationsService', () => {
           ...args.data,
         };
         return latest;
+      },
+    );
+    // The SENT receipt is written in autocommit after the live-users transaction.
+    prisma.notification.updateMany.mockImplementation(
+      async (args: {
+        data: Partial<ReturnType<typeof createNotification>>;
+      }) => {
+        latest = {
+          ...(await created()),
+          ...args.data,
+        };
+        return { count: 1 };
       },
     );
     prisma.notification.findUniqueOrThrow.mockImplementation(

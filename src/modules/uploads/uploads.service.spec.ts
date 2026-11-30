@@ -11,6 +11,9 @@ import {
   ManagedUploadStatus,
   Role,
 } from '@prisma/client';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UploadsService } from './uploads.service';
 import { MultipartTransfer } from './multipart-transfer';
@@ -402,6 +405,14 @@ describe('UploadsService', () => {
       },
     );
     managedUpload.count.mockImplementation(() => Promise.resolve(active));
+    // The admitted session has a new multipart receipt, so a PUT URL is issued.
+    const signedPart = jest
+      .spyOn(MultipartTransfer.prototype, 'signedPart')
+      .mockResolvedValue('https://storage.example.test/part');
+    prisma.uploadTransfer.findUnique.mockResolvedValueOnce({
+      protocol: 'MULTIPART',
+      state: 'NEW',
+    });
     managedUpload.create.mockImplementation(({ data }) => {
       active++;
       return Promise.resolve({
@@ -429,8 +440,116 @@ describe('UploadsService', () => {
     expect(
       results.filter((result) => result.status === 'rejected'),
     ).toHaveLength(1);
-    expect(prisma.$queryRaw).toHaveBeenCalledTimes(3); // two quota locks and one URL-issuance fence
+    // Two quota locks. The URL-issuance owner fence now runs inside the
+    // transfer-lock transaction of signedPart (simulated here; covered by the
+    // multipart PostgreSQL suite), so signedPart must receive the owner.
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(signedPart).toHaveBeenCalledTimes(1);
+    expect(signedPart).toHaveBeenCalledWith(
+      expect.any(String),
+      'video/mp4',
+      expect.any(Number),
+      'client-1',
+    );
   });
+  describe('owner fence passed to the transfer lock (non-dev)', () => {
+    it('uploadFile passes the owner as the last argument of transfers.put', async () => {
+      managedUpload.findUniqueOrThrow.mockResolvedValue(
+        session(ManagedUploadStatus.PENDING),
+      );
+      const put = jest
+        .spyOn(MultipartTransfer.prototype, 'put')
+        .mockResolvedValue(undefined as never);
+      jest
+        .spyOn(service as any, 'getSignedReadUrl')
+        .mockResolvedValue('https://signed.example.test/read');
+      const buffer = Buffer.from('hello');
+
+      await service.uploadFile(
+        buffer,
+        'feedback-video/client-1/file.mp4',
+        'video/mp4',
+      );
+
+      expect(put).toHaveBeenCalledTimes(1);
+      expect(put).toHaveBeenCalledWith(
+        'upload-1',
+        'video/mp4',
+        buffer,
+        buffer.length,
+        'client-1',
+      );
+    });
+
+    it('uploadFileFromPath passes the owner as the last argument of transfers.put', async () => {
+      managedUpload.findUniqueOrThrow.mockResolvedValue(
+        session(ManagedUploadStatus.PENDING),
+      );
+      // Consume the lazy read stream before the finally removes the file;
+      // otherwise it opens after rmSync and emits an unhandled ENOENT.
+      const put = jest
+        .spyOn(MultipartTransfer.prototype, 'put')
+        .mockImplementation(async (_id, _type, body) => {
+          for await (const _chunk of body as AsyncIterable<unknown>) {
+            void _chunk;
+          }
+        });
+      const source = path.join(os.tmpdir(), `exom-owner-fence-${Date.now()}`);
+      fs.writeFileSync(source, 'hello');
+      try {
+        await (
+          service as unknown as {
+            uploadFileFromPath(
+              sourcePath: string,
+              bytes: number,
+              fileKey: string,
+              contentType: string,
+            ): Promise<void>;
+          }
+        ).uploadFileFromPath(
+          source,
+          5,
+          'feedback-video/client-1/file.mp4',
+          'video/mp4',
+        );
+      } finally {
+        fs.rmSync(source, { force: true });
+      }
+
+      expect(put).toHaveBeenCalledTimes(1);
+      expect(put).toHaveBeenCalledWith(
+        'upload-1',
+        'video/mp4',
+        expect.anything(),
+        5,
+        'client-1',
+      );
+    });
+
+    it('completeSession passes the owner as the last argument of transfers.publish', async () => {
+      managedUpload.findFirst.mockResolvedValueOnce(
+        session(ManagedUploadStatus.PENDING),
+      );
+      managedUpload.findUniqueOrThrow.mockResolvedValue(
+        session(ManagedUploadStatus.VERIFIED),
+      );
+      managedUpload.updateMany.mockResolvedValue({ count: 1 });
+      const publish = jest
+        .spyOn(MultipartTransfer.prototype, 'publish')
+        .mockResolvedValue(undefined as never);
+      jest.spyOn(service as any, 'inspectObject').mockResolvedValue({
+        bytes: 12,
+        mimeType: 'video/mp4',
+        header: Buffer.from([0, 0, 0, 0, 0x66, 0x74, 0x79, 0x70, 0, 0, 0, 0]),
+      });
+
+      await service.completeSession('client-1', 'upload-1');
+
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(publish).toHaveBeenCalledWith('upload-1', 'client-1');
+    });
+  });
+
   it('P4: a temporary object inspection failure preserves the pending session and object', async () => {
     managedUpload.findFirst.mockResolvedValue(
       session(ManagedUploadStatus.PENDING),
